@@ -1,0 +1,19 @@
+# Python 3.11-3.13 (tested with Python 3.13, CPU only, no GPU)
+numpy==2.5.3
+pandas==2.3.3
+scipy==1.18.1
+statsmodels==0.15.0
+arch==9.0.0
+pmdarima==2.1.1
+statsforecast==2.1.1
+lightgbm==4.7.0
+matplotlib==3.11.2
+openpyxl==3.1.5
+# Pretrained foundation model (used zero-shot): amazon/chronos-2 from Hugging Face,
+# revision 915ec4364a8c2ad819c5cbfaf17fb092943969b0 (pinned in stat563/config.py),
+# loaded with chronos-forecasting 2.3.2. Install the CPU build of PyTorch if you
+# have no GPU:  pip install torch --index-url https://download.pytorch.org/whl/cpu
+chronos-forecasting==2.3.2
+torch==2.16.0
+transformers==5.27.1
+accelerate==1.16.0

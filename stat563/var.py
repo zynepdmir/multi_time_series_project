@@ -1,0 +1,357 @@
+"""Vector autoregressions estimated by OLS, equation by equation (Lecture 2), with the
+residual checks, causality tests and bootstrap tools used in the project.
+
+Regressors of a VAR(p): the p lags of every variable (y1.l1, y2.l1, ..., yK.lp), then
+a constant (det='const'), a linear trend (det='both') and 11 centred seasonal dummies
+(calendar months January-November), plus optional exogenous dummies."""
+import numpy as np
+import pandas as pd
+from scipy import stats
+
+from .config import SEED
+
+
+def season_dummies(mon):
+    """11 centred seasonal dummies (January..November; December is the base)."""
+    mon = np.asarray(mon)
+    return np.column_stack([(mon == j).astype(float) - 1.0 / 12 for j in range(1, 12)])
+
+
+def det_matrix(n_obs, mon, det="const", season=True, t0=1, exog=None):
+    """Deterministic regressors for n_obs rows: constant, trend, seasonal dummies, exog."""
+    cols, names = [], []
+    if det in ("const", "both"):
+        cols.append(np.ones(n_obs)); names.append("const")
+    if det == "both":
+        cols.append(np.arange(t0, t0 + n_obs, dtype=float)); names.append("trend")
+    if season:
+        S = season_dummies(mon)
+        cols += list(S.T); names += [f"sd{j}" for j in range(1, 12)]
+    if exog is not None:
+        E = np.asarray(exog, float).reshape(n_obs, -1)
+        cols += list(E.T); names += [f"exo{j + 1}" for j in range(E.shape[1])]
+    M = np.column_stack(cols) if cols else np.zeros((n_obs, 0))
+    return M, names
+
+
+class VAR:
+    """VAR(p) by OLS. Y: DataFrame (T x K) with a monthly PeriodIndex."""
+
+    def __init__(self, Y, p, det="const", season=True, exog=None):
+        self.names = list(Y.columns)
+        self.index = Y.index
+        self.Yfull = np.asarray(Y, float)
+        self.mon_full = np.asarray(Y.index.month)
+        self.p, self.det, self.season = p, det, season
+        self.exog_full = None if exog is None else np.asarray(exog, float).reshape(len(Y), -1)
+        T, K = self.Yfull.shape
+        self.K, self.n = K, T - p
+        lags = np.column_stack([self.Yfull[p - l:T - l, :] for l in range(1, p + 1)])
+        D, dn = det_matrix(self.n, self.mon_full[p:], det, season, t0=p + 1,
+                           exog=None if exog is None else self.exog_full[p:])
+        self.Xlag, self.Xdet = lags, D
+        self.X = np.column_stack([lags, D])
+        self.reg_names = [f"{v}.l{l}" for l in range(1, p + 1) for v in self.names] + dn
+        self.y = self.Yfull[p:, :]
+        XtX_inv = np.linalg.pinv(self.X.T @ self.X)
+        self.B = (XtX_inv @ self.X.T @ self.y).T                 # K x m
+        self.U = self.y - self.X @ self.B.T
+        self.m = self.X.shape[1]
+        self.XtX_inv = XtX_inv
+        self.df = self.n - self.m
+        self.sigma = self.U.T @ self.U / self.df                 # df-adjusted
+        self.A = [self.B[:, (l - 1) * K:l * K] for l in range(1, p + 1)]
+        self.C = self.B[:, K * p:]
+
+    # --- dynamics ---------------------------------------------------------
+    def companion(self):
+        K, p = self.K, self.p
+        top = np.column_stack(self.A)
+        if p == 1:
+            return top
+        return np.vstack([top, np.column_stack([np.eye(K * (p - 1)), np.zeros((K * (p - 1), K))])])
+
+    def max_root(self):
+        return float(np.max(np.abs(np.linalg.eigvals(self.companion()))))
+
+    def roots(self):
+        return np.linalg.eigvals(self.companion())
+
+    def phi(self, H):
+        """MA coefficient matrices Phi_0..Phi_H, array (H+1, K, K)."""
+        return ma_from_A(self.A, H)
+
+    def chol(self, order=None):
+        """Lower Cholesky factor of Sigma_u in the given variable order (original order of rows/cols)."""
+        return chol_order(self.sigma, self.names, order)
+
+    def psi(self, H, order=None):
+        P = self.chol(order)
+        return np.einsum("hij,jk->hik", self.phi(H), P)
+
+    # --- forecasting --------------------------------------------------------
+    def future_det(self, H, exog_future=None):
+        last = self.index[-1]
+        fut = pd.period_range(last + 1, periods=H, freq="M")
+        ex = None
+        if self.exog_full is not None:
+            ex = np.zeros((H, self.exog_full.shape[1])) if exog_future is None else exog_future
+        D, _ = det_matrix(H, np.asarray(fut.month), self.det, self.season,
+                          t0=len(self.Yfull) + 1, exog=ex)
+        return D
+
+    def predict(self, H, exog_future=None):
+        D = self.future_det(H, exog_future)
+        hist = list(self.Yfull[-self.p:, :])
+        out = np.zeros((H, self.K))
+        for h in range(H):
+            yh = self.C @ D[h] if D.shape[1] else np.zeros(self.K)
+            for l in range(1, self.p + 1):
+                yh = yh + self.A[l - 1] @ hist[-l]
+            out[h] = yh
+            hist.append(yh)
+        return pd.DataFrame(out, columns=self.names)
+
+    # --- simulation for the bootstrap ---------------------------------------
+    def simulate(self, U_star):
+        """Data generated by the fitted VAR with residuals U_star (n x K), same start values."""
+        y = self.Yfull.copy()
+        p = self.p
+        det = self.Xdet @ self.C.T if self.Xdet.shape[1] else np.zeros((self.n, self.K))
+        for t in range(self.n):
+            v = det[t] + U_star[t]
+            for l in range(1, p + 1):
+                v = v + self.A[l - 1] @ y[p + t - l]
+            y[p + t] = v
+        return pd.DataFrame(y, index=self.index, columns=self.names)
+
+    def refit(self, Ydf):
+        return VAR(Ydf, self.p, self.det, self.season,
+                   None if self.exog_full is None else self.exog_full)
+
+    # --- information criteria -------------------------------------------------
+    def logdet(self):
+        return float(np.linalg.slogdet(self.U.T @ self.U / self.n)[1])
+
+
+def ma_from_A(A, H):
+    K = A[0].shape[0]
+    Ph = np.zeros((H + 1, K, K)); Ph[0] = np.eye(K)
+    for i in range(1, H + 1):
+        for j in range(1, min(i, len(A)) + 1):
+            Ph[i] += Ph[i - j] @ A[j - 1]
+    return Ph
+
+
+def chol_order(Sigma, names, order=None):
+    """Lower-triangular B with B B' = Sigma, recursive in 'order' (rows/cols in the original order)."""
+    if order is None:
+        return np.linalg.cholesky(Sigma)
+    ix = [names.index(v) for v in order]
+    Pord = np.linalg.cholesky(Sigma[np.ix_(ix, ix)])
+    B = np.zeros_like(Sigma)
+    B[np.ix_(ix, ix)] = Pord
+    return B
+
+
+# ---------------------------------------------------------------------------
+# Lag selection (as vars::VARselect: common sample, deterministic terms counted)
+def var_select(Y, pmax=8, det="const", season=True, exog=None):
+    T, K = Y.shape
+    rows = []
+    for p in range(1, pmax + 1):
+        sub = Y.iloc[pmax - p:]
+        ex = None if exog is None else np.asarray(exog)[pmax - p:]
+        f = VAR(sub, p, det, season, ex)
+        n = f.n
+        nd = f.Xdet.shape[1]
+        sd = np.linalg.det(f.U.T @ f.U / n)
+        k_par = p * K ** 2 + K * nd
+        rows.append(dict(p=p,
+                         AIC=np.log(sd) + 2 * k_par / n,
+                         HQ=np.log(sd) + 2 * np.log(np.log(n)) * k_par / n,
+                         SC=np.log(sd) + np.log(n) * k_par / n,
+                         FPE=((n + p * K + nd) / (n - p * K - nd)) ** K * sd))
+    tab = pd.DataFrame(rows)
+    choice = {c: int(tab.loc[tab[c].idxmin(), "p"]) for c in ["AIC", "HQ", "SC", "FPE"]}
+    return tab, choice
+
+
+# ---------------------------------------------------------------------------
+# Residual checks (as vars::serial.test, normality.test, arch.test)
+def _lag_resid(U, h):
+    n, K = U.shape
+    L = np.zeros((n, K * h))
+    for i in range(1, h + 1):
+        L[i:, (i - 1) * K:i * K] = U[:-i]
+    return L
+
+
+def serial_lm(fit, h=5, U=None, Xreg=None):
+    """Breusch-Godfrey LM test and its Edgerton-Shukur F version (residual autocorrelation)."""
+    U = fit.U if U is None else U
+    Xr = fit.X if Xreg is None else Xreg
+    n, K = U.shape
+    R = np.column_stack([Xr, _lag_resid(U, h)])
+    e1 = U - Xr @ np.linalg.lstsq(Xr, U, rcond=None)[0]
+    e0 = U - R @ np.linalg.lstsq(R, U, rcond=None)[0]
+    s1, s0 = e1.T @ e1 / n, e0.T @ e0 / n
+    LM = n * (K - np.trace(np.linalg.solve(s1, s0)))
+    df = h * K ** 2
+    p_bg = stats.chi2.sf(LM, df)
+    R2r = 1 - np.linalg.det(s0) / np.linalg.det(s1)
+    m = K * h; q = 0.5 * K * m - 1
+    N = n - Xr.shape[1] - m - 0.5 * (K - m + 1)
+    r = np.sqrt((K ** 2 * m ** 2 - 4) / (K ** 2 + m ** 2 - 5))
+    LMF = (1 - (1 - R2r) ** (1 / r)) / (1 - R2r) ** (1 / r) * (N * r - q) / (K * m)
+    df2 = np.floor(N * r - q)
+    return dict(BG=LM, BG_p=p_bg, ES=LMF, ES_p=stats.f.sf(LMF, df, df2))
+
+
+def portmanteau_adj(fit, h=12, U=None, n_par_lags=None):
+    """Adjusted portmanteau test (Lutkepohl 2005, 4.4.3), df = K^2 (h - p)."""
+    U = fit.U if U is None else U
+    n, K = U.shape
+    U = U - U.mean(0)
+    C0inv = np.linalg.inv(U.T @ U / n)
+    Q = 0.0
+    for j in range(1, h + 1):
+        Cj = U[j:].T @ U[:-j] / n
+        Q += np.trace(Cj.T @ C0inv @ Cj @ C0inv) / (n - j)
+    Q *= n ** 2
+    df = K ** 2 * (h - (fit.p if n_par_lags is None else n_par_lags))
+    return Q, stats.chi2.sf(Q, df)
+
+
+def jb_multi(U):
+    n, K = U.shape
+    U = U - U.mean(0)
+    P = np.linalg.cholesky(U.T @ U / n).T            # upper, as R's chol()
+    S = U @ np.linalg.inv(P)
+    b1 = (S ** 3).mean(0); b2 = (S ** 4).mean(0)
+    stat = n * b1 @ b1 / 6 + n * (b2 - 3) @ (b2 - 3) / 24
+    return stat, stats.chi2.sf(stat, 2 * K)
+
+
+def arch_multi(U, lags=5):
+    n, K = U.shape
+    U = U - U.mean(0)
+    il = np.tril_indices(K)
+    V = np.array([np.outer(u, u)[il] for u in U])
+    c = V.shape[1]
+    Ydep = V[lags:]
+    Xl = np.column_stack([np.ones(len(Ydep))] + [V[lags - l:-l] for l in range(1, lags + 1)])
+    e0 = Ydep - Ydep.mean(0)
+    e1 = Ydep - Xl @ np.linalg.lstsq(Xl, Ydep, rcond=None)[0]
+    om0 = np.cov(e0.T); om1 = np.cov(e1.T)
+    R2 = 1 - (2 / (K * (K + 1))) * np.trace(om1 @ np.linalg.inv(om0))
+    stat = 0.5 * len(Ydep) * K * (K + 1) * R2
+    df = lags * K ** 2 * (K + 1) ** 2 / 4
+    return stat, stats.chi2.sf(stat, df)
+
+
+def var_diag(fit, U=None, Xreg=None, p=None):
+    U = fit.U if U is None else U
+    s = serial_lm(fit, 5, U, Xreg)
+    return dict(p=fit.p if p is None else p, max_root=fit.max_root(),
+                PT12_p=portmanteau_adj(fit, 12, U, p)[1], BG5_p=s["BG_p"], ES5_p=s["ES_p"],
+                JB_p=jb_multi(U)[1], ARCH5_p=arch_multi(U, 5)[1])
+
+
+# ---------------------------------------------------------------------------
+# Causality
+def wald_lags(fit, cause, effect, lags=None):
+    """Wald test that the first 'lags' lags of 'cause' are zero in the equation of 'effect'."""
+    lags = fit.p if lags is None else lags
+    i = fit.names.index(effect)
+    idx = [fit.reg_names.index(f"{cause}.l{l}") for l in range(1, lags + 1)]
+    b = fit.B[i, idx]
+    s2 = fit.U[:, i] @ fit.U[:, i] / fit.df
+    V = s2 * fit.XtX_inv[np.ix_(idx, idx)]
+    W = float(b @ np.linalg.solve(V, b))
+    return dict(chisq=W, df=lags, p_chisq=stats.chi2.sf(W, lags),
+                F=W / lags, p_F=stats.f.sf(W / lags, lags, fit.df))
+
+
+def wild_granger(fit, cause, effect, B=999, seed=SEED):
+    """Granger F test into 'effect' with a wild (Rademacher) bootstrap p-value, robust to
+    heteroscedasticity."""
+    rng = np.random.default_rng(seed)
+    i = fit.names.index(effect)
+    y = fit.y[:, i]; Xu = fit.X
+    drop = [fit.reg_names.index(f"{cause}.l{l}") for l in range(1, fit.p + 1)]
+    Xr = np.delete(Xu, drop, axis=1)
+    q, n = len(drop), len(y)
+
+    def Fstat(yy):
+        ru = yy - Xu @ np.linalg.lstsq(Xu, yy, rcond=None)[0]
+        rr = yy - Xr @ np.linalg.lstsq(Xr, yy, rcond=None)[0]
+        return ((rr @ rr - ru @ ru) / q) / (ru @ ru / (n - Xu.shape[1]))
+
+    F0 = Fstat(y)
+    br = np.linalg.lstsq(Xr, y, rcond=None)[0]
+    fit_r = Xr @ br; e_r = y - fit_r
+    Fb = np.array([Fstat(fit_r + e_r * rng.choice([-1.0, 1.0], n)) for _ in range(B)])
+    return dict(F=F0, p_classical=stats.f.sf(F0, q, n - Xu.shape[1]),
+                p_wild=(1 + np.sum(Fb >= F0)) / (B + 1))
+
+
+def block_granger(fit, causes, effects):
+    """Wald test that all lags of 'causes' are zero in all 'effects' equations (system test)."""
+    idx = [fit.reg_names.index(f"{c}.l{l}") for c in causes for l in range(1, fit.p + 1)]
+    eqs = [fit.names.index(e) for e in effects]
+    b = np.concatenate([fit.B[i, idx] for i in eqs])
+    Sig = fit.U.T @ fit.U / fit.df
+    V = np.kron(Sig[np.ix_(eqs, eqs)], fit.XtX_inv[np.ix_(idx, idx)])
+    W = float(b @ np.linalg.solve(V, b)); q = len(b)
+    df2 = len(effects) * fit.df
+    return dict(F=W / q, df1=q, df2=df2, p=stats.f.sf(W / q, q, df2))
+
+
+def instantaneous_causality(fit, cause):
+    """Wald test that the residual covariances of 'cause' with the other variables are zero."""
+    K = fit.K; i = fit.names.index(cause)
+    S = fit.U.T @ fit.U / fit.n
+    others = [j for j in range(K) if j != i]
+    s = S[i, others]
+    # asymptotic variance of the covariances (Gaussian): Var(s_ij) = (s_ii s_jj + s_ij^2)/n
+    V = np.array([[ (S[i, i] * S[j, k] + S[i, k] * S[j, i]) for k in others] for j in others]) / fit.n
+    W = float(s @ np.linalg.solve(V, s))
+    return dict(chisq=W, df=len(others), p=stats.chi2.sf(W, len(others)))
+
+
+def lr_diagonal(fit):
+    """LR test that the residual covariance matrix is diagonal (identification problem?)."""
+    U = fit.U; n, K = U.shape
+    Om = U.T @ U / n
+    LR = n * (np.sum(np.log(np.diag(Om))) - np.linalg.slogdet(Om)[1])
+    df = K * (K - 1) / 2
+    return dict(LR=LR, df=df, p_value=stats.chi2.sf(LR, df))
+
+
+# ---------------------------------------------------------------------------
+# Bootstrap bands for orthogonalised impulse responses of one variable
+def boot_irf(fit, target, H, R=1000, level=0.95, order=None, seed=SEED):
+    """Residual bootstrap (residuals rescaled by sqrt(n/(n-m))) of the orthogonalised
+    responses of 'target' to every shock. Returns dict est/lo/hi, arrays (K shocks x H+1)."""
+    rng = np.random.default_rng(seed)
+    j = fit.names.index(target)
+    e0 = (fit.U - fit.U.mean(0)) * np.sqrt(fit.n / (fit.n - fit.m))
+    one = lambda f: f.psi(H, order)[:, j, :].T                     # shocks x horizons
+    draws = np.empty((R, fit.K, H + 1))
+    for b in range(R):
+        Ystar = fit.simulate(e0[rng.integers(0, fit.n, fit.n)])
+        draws[b] = one(fit.refit(Ystar))
+    a = (1 - level) / 2
+    return dict(est=one(fit), lo=np.quantile(draws, a, axis=0), hi=np.quantile(draws, 1 - a, axis=0))
+
+
+def tiao_box(X, lag_max=12):
+    """Tiao-Box indicator symbols: +, - or . for each cross-correlation at lags 1..lag_max."""
+    A = np.asarray(X, float); A = (A - A.mean(0)) / A.std(0)
+    n, K = A.shape; bound = 2 / np.sqrt(n)
+    out = {}
+    for l in range(1, lag_max + 1):
+        R = A[l:].T @ A[:-l] / n                   # corr(x_i,t , x_j,t-l)
+        out[l] = np.where(R > bound, "+", np.where(R < -bound, "-", "."))
+    return out
