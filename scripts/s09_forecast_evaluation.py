@@ -91,7 +91,9 @@ cvs = {}
 for w in ("expanding", "sliding"):
     print(f"\n{w} window: {len(origins)} origins ({labels[first]} .. {labels[n - 2]}) ...")
     t0 = time.perf_counter()
-    cvs[w] = ev.run_cv(LV, models, origins, H, w, w_slide=first)
+    # sliding width = size of the first expanding window (2015-01 .. 2021-12 = 84 months);
+    # `first` is the 0-based index of the first origin, so the window holds first + 1 months
+    cvs[w] = ev.run_cv(LV, models, origins, H, w, w_slide=first + 1)
     print(f"  done in {time.perf_counter() - t0:.0f} s")
 cv, cs = cvs["expanding"], cvs["sliding"]
 

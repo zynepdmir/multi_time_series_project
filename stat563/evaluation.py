@@ -84,6 +84,7 @@ def run_cv(LV, models, origins, H_max, window="expanding", w_slide=84, verbose=T
     for i, T0 in enumerate(origins):
         T1 = 0 if window == "expanding" else T0 - w_slide + 1
         tr = LV.iloc[T1:T0 + 1]
+        assert window == "expanding" or len(tr) == w_slide, "sliding window has the wrong length"
         y0 = lk[T0]
         hs = np.arange(1, min(H_max, n - 1 - T0) + 1)
         act[i, hs - 1] = 100 * (lk[T0 + hs] - y0)
