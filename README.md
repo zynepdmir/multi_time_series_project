@@ -90,11 +90,11 @@ Test run: 2-core Intel Xeon CPU at 2.3 GHz, 8 GB RAM, no GPU, Python 3.13.
 
 | | Time |
 |---|---|
-| Full analysis (`python run_all.py`) | about 2 minutes |
+| Full analysis (`python run_all.py`) | about 2–3 minutes (a run on Google Colab's free CPU took 5.3 minutes) |
 | Rolling-origin comparison (step 9, 2 × 57 origins, 14 models) | about 80 seconds |
 | LightGBM tuning (step 8) | about 10 seconds |
 | LightGBM per forecast origin (12 horizons, point + 9 quantiles at 4 horizons) | about 0.2 seconds |
-| Chronos-2: one-off model load (after download) | about 3 seconds |
+| Chronos-2: one-off model load (after download) | 3–30 seconds, varies between runs |
 | Chronos-2 per forecast origin (12 months; with covariates) | about 0.09 (0.11) seconds |
 | VECM / VAR models per forecast origin | under 0.01 seconds |
 

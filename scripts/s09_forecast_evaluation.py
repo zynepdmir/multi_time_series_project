@@ -30,7 +30,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
-from stat563.config import (EVAL_START, HORIZONS, SUBPERIODS, USE_CHRONOS, QUANTS)
+from stat563.config import (EVAL_START, HORIZONS, SUBPERIODS, USE_CHRONOS, QUANTS, TABLE_DIR)
 from stat563.data import load_all
 from stat563.unitroot import ur_row
 from stat563 import forecasting as fc
@@ -81,10 +81,14 @@ def order_of(x):
     return 0 if d0 == "stationary" else 1 if d1 == "stationary" else 2
 
 
-ends = [labels[i] for i in np.round(np.linspace(first, n - 2, 6)).astype(int)]
-show_table(pd.DataFrame([dict(window_end=e, **{v: order_of(LV.loc[:e, v]) for v in ["lKFE", "lCOST", "RATE"]})
-                         for e in ends]), "t09_integration_windows",
-           "Integration order of the LEVELS inside the training windows (2 = inflation I(1))")
+# every expanding training window (one per origin, 57 windows; about 1 second)
+iw = pd.DataFrame([dict(window_end=labels[o], **{v: order_of(LV.iloc[:o + 1][v]) for v in ["lKFE", "lCOST", "RATE"]})
+                   for o in origins])
+iw.to_csv(TABLE_DIR / "t09_integration_windows.csv", index=False)
+show_table(pd.DataFrame([dict(series=v, windows=len(iw), **{f"order_{k}": int((iw[v] == k).sum()) for k in (0, 1, 2)})
+                         for v in ["lKFE", "lCOST", "RATE"]]), "t09_integration_summary",
+           "Integration order of the LEVELS in every expanding training window (2 = inflation I(1)); "
+           "one row per window in tables/t09_integration_windows.csv")
 
 # --- Rolling-origin loop -------------------------------------------------------------------------------
 cvs = {}
