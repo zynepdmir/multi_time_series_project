@@ -86,16 +86,21 @@ Report figure and table numbers (Fig. 1, TABLE I, …) are assigned in the repor
 
 ## Hardware and run time
 
-Test run: 2-core Intel Xeon CPU at 2.3 GHz, 8 GB RAM, no GPU, Python 3.13.
+Two test runs of `python run_all.py`:
+1. Linux, 2-core Intel Xeon CPU at 2.3 GHz, 8 GB RAM, no GPU, Python 3.13.
+2. Windows 11, Intel CPU with 8 logical cores, no GPU, Python 3.12.
 
-| | Time |
-|---|---|
-| Full analysis (`python run_all.py`) | about 2–3 minutes (a run on Google Colab's free CPU took 5.3 minutes) |
-| Rolling-origin comparison (step 9, 2 × 57 origins, 14 models) | about 80 seconds |
-| LightGBM tuning (step 8) | about 10 seconds |
-| LightGBM per forecast origin (12 horizons, point + 9 quantiles at 4 horizons) | about 0.2 seconds |
-| Chronos-2: one-off model load (after download) | 3–30 seconds, varies between runs |
-| Chronos-2 per forecast origin (12 months; with covariates) | about 0.09 (0.11) seconds |
-| VECM / VAR models per forecast origin | under 0.01 seconds |
+Both runs give identical results except for the ARIMA benchmark, whose errors differ in the third decimal between the two machines (for example, RMSE at h = 12 is 26.11 on run 1 and 26.15 on run 2). A run on Google Colab's free CPU took 5.3 minutes.
+
+| | Run 1 | Run 2 |
+|---|---|---|
+| Full analysis (`python run_all.py`) | 2.3 minutes | 6.6 minutes |
+| Rolling-origin comparison (step 9, 2 × 57 origins, 14 models) | 74 seconds | 255 seconds |
+| LightGBM tuning (step 8) | 9 seconds | 36 seconds |
+| Chronos-2: one-off model load (after download) | 3–30 seconds | 36 seconds |
+| Per forecast origin: ARIMA | 0.27 seconds | 1.0 second |
+| Per forecast origin: LightGBM (12 horizons, point + 9 quantiles at 4 horizons) | 0.16 seconds | 0.66 seconds |
+| Per forecast origin: Chronos-2 (with covariates) | 0.07 (0.09) seconds | 0.15 (0.22) seconds |
+| Per forecast origin: VECM / VAR models | under 0.01 seconds | about 0.01–0.02 seconds |
 
 The exact per-model times of each run are saved in `outputs/tables/t09_cost.csv`, and the time per step in `outputs/tables/t00_runtime.csv`.
